@@ -1,0 +1,67 @@
+short, listener: as bound
+short, bind over it: errno 48
+short, its directory: one name
+short, connect: ok
+short, client's peer: as bound
+short, accepted: as bound
+short, listener in a child: as bound
+short, peer of a child's client: as bound
+short, listener after unlink: as bound
+short, bind again: ok
+short, sender of a datagram: as bound
+longest, listener: as bound
+longest, bind over it: errno 48
+longest, its directory: one name
+longest, connect: ok
+longest, client's peer: as bound
+longest, accepted: as bound
+longest, listener in a child: as bound
+longest, peer of a child's client: as bound
+longest, listener after unlink: as bound
+longest, bind again: ok
+longest, sender of a datagram: as bound
+no room for its end, listener: as bound
+no room for its end, bind over it: errno 48
+no room for its end, its directory: one name
+no room for its end, connect: ok
+no room for its end, client's peer: as bound
+no room for its end, accepted: as bound
+no room for its end, listener in a child: as bound
+no room for its end, peer of a child's client: as bound
+no room for its end, listener after unlink: as bound
+no room for its end, bind again: ok
+no room for its end, sender of a datagram: as bound
+through a link, listener: as bound
+through a link, bind over it: errno 48
+through a link, its directory: one name
+through a link, connect: ok
+through a link, client's peer: as bound
+through a link, accepted: as bound
+through a link, listener in a child: as bound
+through a link, peer of a child's client: as bound
+through a link, listener after unlink: as bound
+through a link, bind again: ok
+through a link, sender of a datagram: as bound
+long last component, listener: as bound
+long last component, bind over it: errno 48
+long last component, its directory: one name
+long last component, connect: ok
+long last component, client's peer: as bound
+long last component, accepted: as bound
+long last component, listener in a child: as bound
+long last component, peer of a child's client: as bound
+long last component, listener after unlink: as bound
+long last component, bind again: ok
+long last component, sender of a datagram: as bound
+relative, listener: as bound
+relative, bind over it: errno 48
+relative, its directory: one name
+relative, connect: ok
+relative, client's peer: as bound
+relative, accepted: as bound
+relative, listener in a child: as bound
+relative, peer of a child's client: as bound
+relative, listener after unlink: as bound
+relative, bind again: ok
+relative, sender of a datagram: as bound
+end: reached
