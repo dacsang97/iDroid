@@ -45,6 +45,7 @@
 #include "fsevents.h"
 #include "gen/trap_names.inc"
 #include "identity.h"
+#include "fd_watch.h"
 #include "kevent.h"
 #include "log.h"
 #include "proc.h"
@@ -3512,6 +3513,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
                        SYS_recvmsg, fd, reinterpret_cast<long>(&msg), flags))
                  : recvmsg(fd, &msg, flags);
     };
+    WaitingCall call(fd);
     r = do_recvmsg();
     if (r < 0 && errno == EFAULT) {
       bool prepared = false;
@@ -3522,6 +3524,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       }
       if (prepared) r = do_recvmsg();
     }
+    r = call.end(r);
   }
   if (r < 0) return Sys::fail(d::err(errno));
   if (r >= 8 && icmp6_rx) {
@@ -3749,11 +3752,13 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
       return Sys::fail(d::EFAULT_);
   }
   Address peer;
+  WaitingCall call(fd);
   int conn = pthread_cancel::use_cancel_syscall()
                  ? static_cast<int>(pthread_cancel::raw_or_cancel(
                        SYS_accept4, fd, reinterpret_cast<long>(peer.ptr()),
                        reinterpret_cast<long>(&peer.len)))
                  : accept(fd, peer.ptr(), &peer.len);
+  conn = static_cast<int>(call.end(conn, ECONNABORTED));
   if (conn < 0) return Sys::fail(d::err(errno));
   // Through the loopback interface everything is the device's own, whatever address it used.
   char dev[16] = {};
@@ -6388,8 +6393,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
           };
           {
             threads::BlockingGuard bg(!(rflags & MSG_DONTWAIT) && threads::fd_may_block(fd));
+            WaitingCall call(fd);
             r = receive();
             if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2])) r = receive();
+            r = call.end(r);
           }
           if (r >= 8 && a[2] >= 8 && icmp6_rx) {
             uint8_t hdr8[8];

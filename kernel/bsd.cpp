@@ -52,6 +52,7 @@
 #include "commpage.h"
 #include "cpu_topo.h"
 #include "diskimage.h"
+#include "fd_watch.h"
 #include "fsevents.h"
 #include "fileport.h"
 #include "gpu.h"
@@ -1669,13 +1670,7 @@ ssize_t nosigpipe_write(int fd, Write op, SockWrite sock_op, ShortWrite short_wr
 Lock fd_slots[256];
 Lock& fd_slot(int fd) { return fd_slots[static_cast<unsigned>(fd) % std::size(fd_slots)]; }
 
-// A descriptor number that a call uses over more than one step (sendfile). A close or dup2
-// onto it marks the watch. The lists go with fd_slots' stripes, under their locks.
-struct FdWatch {
-  int fd;
-  bool replaced;
-  FdWatch* next;
-};
+// The watches (fd_watch.h) go with fd_slots' stripes, under their locks.
 FdWatch* fd_watches[std::size(fd_slots)];
 FdWatch*& fd_watch_list(int fd) { return fd_watches[static_cast<unsigned>(fd) % std::size(fd_slots)]; }
 
@@ -1685,19 +1680,59 @@ void fd_replaced(int fd) {  // the caller holds fd_slot(fd)
 }
 
 struct WatchedFd : FdWatch {
-  explicit WatchedFd(int number) : FdWatch{number, false, nullptr} {
-    Hold hold(fd_slot(fd));
-    next = fd_watch_list(fd);
-    fd_watch_list(fd) = this;
-  }
-  ~WatchedFd() {
-    Hold hold(fd_slot(fd));
-    FdWatch** at = &fd_watch_list(fd);
-    while (*at != this) at = &(*at)->next;
-    *at = next;
-  }
+  explicit WatchedFd(int number) : FdWatch{number} { watch_fd(*this); }
+  ~WatchedFd() { unwatch_fd(*this); }
   WatchedFd(const WatchedFd&) = delete;
   WatchedFd& operator=(const WatchedFd&) = delete;
+};
+
+// Interrupts the calls that wait on the socket at `fd`, whose slot the caller holds. False when
+// there is none (any more). `from`: what dup2 is to put there, which leaves `fd` as it is where
+// that is not open or is `fd` itself.
+bool interrupt_waiting(int fd, bool replacing, int from) {
+  bool any = false;
+  for (FdWatch* w = fd_watch_list(fd); w; w = w->next) {
+    // A signal's handler may close what its own thread waits on: that call is not running.
+    if (w->fd != fd || !w->waiter || w->waiter == shm::tid()) continue;
+    if (!any) {
+      struct stat st;
+      if (fstat(fd, &st) != 0 || !S_ISSOCK(st.st_mode)) return false;
+      if (replacing && (from == fd || fcntl(from, F_GETFD) < 0)) return false;
+      any = true;
+    }
+    w->ended = true;
+    syscall(SYS_tgkill, getpid(), w->waiter, kCancelSignal);
+  }
+  return any;
+}
+
+// Holds the slot of a number that is about to be closed or replaced, with no call left that
+// waits on a socket there. A signal can arrive just before the thread enters the host's call,
+// and is then lost, so it is sent until the thread has left. The slot is free in between: the
+// thread needs it to leave.
+class EndedCalls {
+ public:
+  explicit EndedCalls(int fd) : EndedCalls(fd, false, -1) {}
+  EndedCalls(int to, int from) : EndedCalls(to, true, from) {}
+  ~EndedCalls() { slot_.unlock(); }
+  EndedCalls(const EndedCalls&) = delete;
+  EndedCalls& operator=(const EndedCalls&) = delete;
+
+ private:
+  EndedCalls(int fd, bool replacing, int from) : slot_(fd_slot(fd)) {
+    for (int tries = 0;; ++tries) {
+      slot_.lock();
+      if (!interrupt_waiting(fd, replacing, from)) return;
+      if (tries == 1000) {
+        logf("ikernel: close: a call on descriptor %d did not end in a second", fd);
+        return;
+      }
+      slot_.unlock();
+      const timespec nap{0, tries < 10 ? 50'000 : 1'000'000};
+      nanosleep(&nap, nullptr);
+    }
+  }
+  Lock& slot_;
 };
 
 // What XNU has as a vnode behind a descriptor (DTYPE_VNODE): a file, a directory, a device,
@@ -3204,9 +3239,22 @@ void reset_fd_slots_after_fork() {
   for (auto& list : fd_watches) list = nullptr;  // other threads' stacks: gone
 }
 
+void watch_fd(FdWatch& w) {
+  Hold hold(fd_slot(w.fd));
+  w.next = fd_watch_list(w.fd);
+  fd_watch_list(w.fd) = &w;
+}
+
+void unwatch_fd(FdWatch& w) {
+  Hold hold(fd_slot(w.fd));
+  FdWatch** at = &fd_watch_list(w.fd);
+  while (*at != &w) at = &(*at)->next;
+  *at = w.next;
+}
+
 int close_guest_slot(int fd) {
   if (gpu::is_host_pidfd(fd)) { errno = EBADF; return -1; }
-  Hold guard(fd_slot(fd));
+  EndedCalls guard(fd);
   fd_replaced(fd);
   const uint64_t gen = exec_fd_gen(fd);
   int result = change_fd(fd, [&] { return close(fd); });
@@ -3216,7 +3264,7 @@ int close_guest_slot(int fd) {
 
 int replace_guest_slot(int from, int to, int flags) {
   if (gpu::is_host_pidfd(from) || gpu::is_host_pidfd(to)) { errno = EBADF; return -1; }
-  Hold guard(fd_slot(to));
+  EndedCalls guard(to, from);
   if (!flags) {
     const uint64_t gen = from != to ? exec_fd_gen(to) : 0;
     int result = change_fd(to, [&] { return dup2(from, to); });
@@ -4010,9 +4058,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
                          SYS_read, fd, static_cast<long>(a[1]), static_cast<long>(a[2])))
                    : read(fd, gp<void>(a[1]), a[2]);
       };
+      WaitingCall call(fd);
       ssize_t r = do_read();
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2])) r = do_read();
-      return transfer(a[0], false, host(r));
+      return transfer(a[0], false, host(call.end(r)));
     }
     case B_write: case B_write_nocancel: case B_guarded_write_np: {
       int fd = static_cast<int>(a[0]);
@@ -4119,6 +4168,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
                          SYS_readv, fd, reinterpret_cast<long>(iovs), cnt))
                    : readv(fd, iovs, cnt);
       };
+      WaitingCall call(fd);
       ssize_t r = do_readv();
       if (r < 0 && errno == EFAULT) {
         bool hit = false;
@@ -4126,7 +4176,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           hit |= memobj::prepare_write(reinterpret_cast<uint64_t>(iovs[i].iov_base), iovs[i].iov_len);
         if (hit) r = do_readv();
       }
-      return transfer(a[0], false, host(r));
+      return transfer(a[0], false, host(call.end(r)));
     }
     case B_writev: case B_writev_nocancel: case B_guarded_writev_np: {
       int fd = static_cast<int>(a[0]);
