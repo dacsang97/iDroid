@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <sys/event.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -120,6 +121,24 @@ int main(int argc, char** argv) {
     }
     printf("%-26s %10.2f ms\n", "kevent pipe x20000", now_ms() - t);
     must(close(p[0]) == 0 && close(p[1]) == 0 && close(kq) == 0, "close kq pipe", 0);
+  }
+
+  {
+    int s[2], z = open("/dev/zero", O_RDONLY);
+    char b = 'x';
+    must(z >= 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, s) == 0, "read setup", 0);
+    t = now_ms();
+    for (int i = 0; i < 100000; ++i) must(read(z, &b, 1) == 1, "read", i);
+    printf("%-26s %10.2f ms\n", "read 1 byte x100000", now_ms() - t);
+    t = now_ms();
+    for (int i = 0; i < 50000; ++i) {
+      must(write(s[1], &b, 1) == 1, "socket write", i);
+      must(recv(s[0], &b, 1, 0) == 1, "socket recv", i);
+    }
+    printf("%-26s %10.2f ms\n", "socket write+recv x50000", now_ms() - t);
+    t = now_ms();
+    for (int i = 0; i < 50000; ++i) must(close(dup(s[0])) == 0, "dup+close", i);
+    printf("%-26s %10.2f ms\n", "socket dup+close x50000", now_ms() - t);
   }
 
   printf("done\n");
